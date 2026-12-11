@@ -4,6 +4,8 @@ All notable changes to `diffdash` are tracked here.
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-11
+
 - The Log tab draws its own commit graph. It showed the ASCII graph of `git log --graph`, with `*` for commits and `| / \` for lines, and a merge took up to three rows that held only lines. Now every row is a commit, with its lanes laid out the way lazygit lays out its graph, and each line keeps one color, blue, magenta or cyan. In Ghostty and kitty the graph uses the git branch drawing symbols U+F5D0 to U+F60D, which those terminals draw themselves: a commit's circle joins its lines, and a merge is a filled circle. Other terminals get box drawing with `○` for a commit and `◎` for a merge, as in lazygit there. No Nerd Font is needed: the terminal draws the branch drawing symbols, and the graph uses no icons. diffdash recognizes Ghostty and kitty from the environment, also inside tmux, and `--graph classic|detailed` overrides it. The hash now comes before the graph, as in lazygit, so the hashes line up and each subject starts right after its own graph. `--once` prints its Log the same way, with the classic symbols when its output is not a terminal. The Log needs one `git log` instead of two.
 
 ## 0.5.0 - 2026-11-16
