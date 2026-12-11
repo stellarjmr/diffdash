@@ -10,6 +10,8 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+use crate::graph;
+
 /// Line counts for one file. `added`/`deleted` are `None` for binary files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileStat {
@@ -76,21 +78,17 @@ pub struct Commit {
     pub rel_date: String,
     pub date: String,
     pub merge: bool,
+    /// Full hashes, first parent first.
+    pub parents: Vec<String>,
     pub subject: String,
     pub files: Vec<FileStat>,
 }
 
-/// One rendered row of `git log --graph`: either a commit or a connector line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GraphRow {
-    pub graph: String,
-    pub commit: Option<usize>,
-}
-
+/// The Log tab: commits newest first, and the row of the commit graph of each.
 #[derive(Debug, Clone, Default)]
 pub struct Log {
     pub commits: Vec<Commit>,
-    pub rows: Vec<GraphRow>,
+    pub graph: Vec<graph::Row>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -306,7 +304,8 @@ impl Repo {
             return Ok(Log::default());
         }
         let n = format!("-n{limit}");
-        // --graph implies --topo-order, so ask for the same order in both calls.
+        // Topological order keeps each branch together, which the graph needs: a
+        // commit comes after all its children, as with `git log --graph`.
         let body = self.git(&[
             "log",
             "--topo-order",
@@ -316,9 +315,8 @@ impl Repo {
             "--format=%x1e%H%x1f%h%x1f%an%x1f%ar%x1f%ad%x1f%P%x1f%s",
         ])?;
         let commits = parse_log(&String::from_utf8_lossy(&body));
-        let graph = self.git(&["log", "--graph", "--color=never", &n, "--format=%x1f%H"])?;
-        let rows = parse_graph(&String::from_utf8_lossy(&graph), &commits);
-        Ok(Log { commits, rows })
+        let graph = graph::layout(&commits);
+        Ok(Log { commits, graph })
     }
 
     /// `since_days == None` means the whole history.
@@ -502,26 +500,12 @@ pub fn parse_log(text: &str) -> Vec<Commit> {
             rel_date: f[3].into(),
             date: f[4].into(),
             merge: f[5].split_whitespace().count() > 1,
+            parents: f[5].split_whitespace().map(String::from).collect(),
             subject: f[6].into(),
             files,
         });
     }
     out
-}
-
-/// Parse `git log --graph --format=%x1f%H`, linking rows to `commits` by hash.
-pub fn parse_graph(text: &str, commits: &[Commit]) -> Vec<GraphRow> {
-    let index: HashMap<&str, usize> =
-        commits.iter().enumerate().map(|(i, c)| (c.hash.as_str(), i)).collect();
-    text.lines()
-        .map(|line| match line.split_once('\x1f') {
-            Some((graph, hash)) => GraphRow {
-                graph: graph.trim_end().to_string(),
-                commit: index.get(hash.trim()).copied(),
-            },
-            None => GraphRow { graph: line.trim_end().to_string(), commit: None },
-        })
-        .collect()
 }
 
 /// Parse `git for-each-ref` output written with [`BRANCH_FORMAT`].
@@ -651,25 +635,12 @@ pub(crate) mod tests {
         let log = parse_log(text);
         assert_eq!(log.len(), 2);
         assert!(log[0].merge);
+        assert_eq!(log[0].parents, ["p1", "p2"]);
         assert!(log[0].files.is_empty());
         assert!(!log[1].merge);
         assert_eq!(log[1].files.len(), 2);
         assert_eq!(totals(&log[1].files), (10, 2));
         assert_eq!(log[1].subject, "Add solver");
-    }
-
-    #[test]
-    fn graph_rows_link_to_commits() {
-        let commits = parse_log(
-            "\x1eaaa\x1fa\x1fA\x1fnow\x1f2026-11-02\x1fp1 p2\x1fm\n\x1ebbb\x1fb\x1fB\x1fnow\x1f2026-11-02\x1fp\x1fc\n",
-        );
-        let rows = parse_graph("*   \x1faaa\n|\\  \n| * \x1fbbb\n", &commits);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].commit, Some(0));
-        assert_eq!(rows[1].commit, None);
-        assert_eq!(rows[1].graph, "|\\");
-        assert_eq!(rows[2].commit, Some(1));
-        assert_eq!(rows[2].graph, "| *");
     }
 
     #[test]
@@ -786,6 +757,33 @@ pub(crate) mod tests {
         assert_eq!(first, second);
 
         fs::remove_dir_all(&wt).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn log_lays_out_the_graph_of_a_merge() {
+        let dir = std::env::temp_dir().join(format!("diffdash-log-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let commit = |name: &str, msg: &str| {
+            fs::write(dir.join(name), msg).unwrap();
+            setup_git(&dir, &["add", "-A"]);
+            setup_git(&dir, &["commit", "-qm", msg]);
+        };
+        setup_git(&dir, &["init", "-q", "-b", "main"]);
+        commit("a.txt", "base");
+        setup_git(&dir, &["switch", "-qc", "side"]);
+        commit("b.txt", "side work");
+        setup_git(&dir, &["switch", "-q", "main"]);
+        commit("c.txt", "main work");
+        setup_git(&dir, &["merge", "-q", "--no-ff", "side", "-m", "merge side"]);
+
+        let log = Repo::open(&dir).unwrap().log(10).unwrap();
+        let subjects: Vec<&str> = log.commits.iter().map(|c| c.subject.as_str()).collect();
+        // Topological order: the merged branch comes before main's own commit.
+        assert_eq!(subjects, ["merge side", "side work", "main work", "base"]);
+        let rows: Vec<String> = log.graph.iter().map(|r| graph::text(r, graph::Symbols::Classic)).collect();
+        assert_eq!(rows, ["◎─╮", "│ ○", "○ │", "○─╯"]);
         fs::remove_dir_all(&dir).unwrap();
     }
 

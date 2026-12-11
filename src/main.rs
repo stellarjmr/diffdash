@@ -1,4 +1,5 @@
 mod git;
+mod graph;
 mod pager;
 mod syntax;
 
@@ -25,7 +26,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Cell, Padding, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
-use git::{Branch, BranchCmp, Branches, Bucket, Commit, FileStat, GraphRow, Log, Repo, Stats, WorkTree, totals};
+use git::{Branch, BranchCmp, Branches, Bucket, Commit, FileStat, Log, Repo, Stats, WorkTree, totals};
+use graph::Symbols;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const REFRESH: Duration = Duration::from_secs(2);
@@ -144,6 +146,8 @@ struct Opts {
     once: bool,
     limit: usize,
     range: usize,
+    /// The symbols of the commit graph; `None` for `--graph auto`.
+    graph: Option<Symbols>,
 }
 
 fn usage() -> String {
@@ -155,6 +159,9 @@ Usage: diffdash [PATH] [options]
 Options:
   -n, --limit N     commits loaded in the Log tab (default 300)
   -r, --range R     initial Stats range: 7d, 30d, 90d, all (default 30d)
+      --graph G     symbols of the commit graph: auto, classic, detailed
+                    (default auto: detailed in Ghostty and kitty, which draw
+                    them themselves, and classic everywhere else)
       --once        print all four views as plain text and exit
                     (the Log section shows at most 30 commits)
   -h, --help        show this help
@@ -177,7 +184,7 @@ Mouse:
 }
 
 fn parse_args() -> Result<Opts, String> {
-    let mut o = Opts { path: PathBuf::from("."), once: false, limit: 300, range: 1 };
+    let mut o = Opts { path: PathBuf::from("."), once: false, limit: 300, range: 1, graph: None };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -200,6 +207,15 @@ fn parse_args() -> Result<Opts, String> {
                     .iter()
                     .position(|(n, _)| *n == v)
                     .ok_or(format!("invalid --range: {v} (use 7d, 30d, 90d, all)"))?;
+            }
+            "--graph" => {
+                let v = args.next().ok_or("--graph needs a value")?;
+                o.graph = match v.as_str() {
+                    "auto" => None,
+                    "classic" => Some(Symbols::Classic),
+                    "detailed" => Some(Symbols::Detailed),
+                    _ => return Err(format!("invalid --graph: {v} (use auto, classic, detailed)")),
+                };
             }
             s if s.starts_with('-') => return Err(format!("unknown option: {s}\n\n{}", usage())),
             s => o.path = PathBuf::from(s),
@@ -495,11 +511,11 @@ fn print_once(repo: &Repo, o: &Opts) -> Result<(), String> {
     }
 
     out += &format!("\n== Log (latest {})\n", log.commits.len());
-    for row in &log.rows {
-        match row.commit.map(|i| &log.commits[i]) {
-            Some(c) => out += &format!("{} {}\n", row.graph, commit_summary(c)),
-            None => out += &format!("{}\n", row.graph),
-        }
+    let symbols = o.graph.unwrap_or_else(graph::detect);
+    // Hashes padded to the longest, so the graphs start in one column.
+    let hash = log.commits.iter().map(|c| cells(&c.short)).max().unwrap_or(0);
+    for (c, row) in log.commits.iter().zip(&log.graph) {
+        out += &format!("{} {} {}\n", pad(&c.short, hash), graph::text(row, symbols), commit_summary(c));
     }
 
     out += &format!(
@@ -567,7 +583,7 @@ fn commit_summary(c: &Commit) -> String {
     } else {
         format!("{}f {} {}", c.files.len(), plus(a), minus(d))
     };
-    format!("{} {}  [{} · {}]  {}", c.short, c.subject, c.author, c.rel_date, stat)
+    format!("{}  [{} · {}]  {}", c.subject, c.author, c.rel_date, stat)
 }
 
 // -------------------------------------------------------------------- TUI
@@ -612,6 +628,8 @@ struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     limit: usize,
+    /// Symbols of the commit graph, settled at start.
+    symbols: Symbols,
     tab: usize,
     range: usize,
     work: Option<WorkTree>,
@@ -660,6 +678,7 @@ impl App {
             tx,
             rx,
             limit: o.limit,
+            symbols: o.graph.unwrap_or_else(graph::detect),
             tab: 0,
             range: o.range,
             work: None,
@@ -870,18 +889,14 @@ impl App {
 
     fn set_log(&mut self, l: Log) {
         let keep = self.selected_commit().map(|c| c.hash.clone());
-        let found = keep.and_then(|h| {
-            l.rows.iter().position(|r| r.commit.is_some_and(|i| l.commits[i].hash == h))
-        });
-        let first = l.rows.iter().position(|r| r.commit.is_some());
+        let found = keep.and_then(|h| l.commits.iter().position(|c| c.hash == h));
+        let first = (!l.commits.is_empty()).then_some(0);
         self.log_state.select(found.or(first));
         self.log = Some(l);
     }
 
     fn selected_commit(&self) -> Option<&Commit> {
-        let log = self.log.as_ref()?;
-        let i = log.rows.get(self.log_state.selected()?)?.commit?;
-        log.commits.get(i)
+        self.log.as_ref()?.commits.get(self.log_state.selected()?)
     }
 
     /// Keeps the selection on the same branch by name; the list is sorted by
@@ -906,9 +921,8 @@ impl App {
     }
 
     fn move_log(&mut self, delta: isize) {
-        let Some(log) = &self.log else { return };
-        let rows = &log.rows;
-        step(&mut self.log_state, rows.len(), delta, |i| rows[i].commit.is_some());
+        let n = self.log.as_ref().map_or(0, |l| l.commits.len());
+        step(&mut self.log_state, n, delta, |_| true);
     }
 
     fn move_sel(&mut self, delta: isize) {
@@ -937,11 +951,11 @@ impl App {
     }
 
     /// Selects row `i` of the current tab's list, unless it is one the keys pass over:
-    /// a section header or a row of graph lines. Returns whether it did.
+    /// a section header. Returns whether it did.
     fn select_row(&mut self, i: usize) -> bool {
         let ok = match self.tab {
             0 => matches!(self.work_rows.get(i), Some(WorkRow::File { .. })),
-            1 => self.log.as_ref().and_then(|l| l.rows.get(i)).is_some_and(|r| r.commit.is_some()),
+            1 => self.log.as_ref().is_some_and(|l| i < l.commits.len()),
             2 => self.stats.as_ref().is_some_and(|s| i < s.by_day.len()),
             _ => self.branches.as_ref().is_some_and(|b| i < b.list.len()),
         };
@@ -1183,9 +1197,9 @@ impl App {
         let [top, bottom] = Layout::vertical([Constraint::Percentage(62), Constraint::Fill(1)]).areas(area);
         let title = Line::from(format!(" Log · latest {} commits ", log.commits.len()));
         let title = first_fit(top.width, vec![title, Line::from(" Log ")]);
-        let table = log_table(log, top.width).block(panel().title(title));
+        let table = log_table(log, top.width, self.symbols).block(panel().title(title));
         f.render_stateful_widget(table, top, &mut self.log_state);
-        self.targets.extend(row_targets(top, self.log_state.offset(), log.rows.len()));
+        self.targets.extend(row_targets(top, self.log_state.offset(), log.commits.len()));
 
         let block = panel();
         let Some(c) = self.selected_commit() else {
@@ -1520,9 +1534,9 @@ fn shown_table(rows: Vec<Row<'static>>, widths: &[usize]) -> Table<'static> {
     Table::new(rows, constraints).row_highlight_style(selected_style())
 }
 
-/// Column widths of the commit list. `widths` is the commit (graph, hash and
+/// Column widths of the commit list. `widths` is the commit (hash, graph and
 /// subject), author, date, files, added, deleted. `hash` is what the hash takes
-/// in the commit column, with its space: 0 when it is hidden.
+/// in the commit column, the longest with its space: 0 when it is hidden.
 struct LogCols {
     hash: usize,
     widths: [usize; 6],
@@ -1534,8 +1548,13 @@ struct LogCols {
 /// goes first, then the author, the date and the hash: the pane below still
 /// shows all three for the selected commit. A subject that is still too long is
 /// clipped on the right, where it matters least.
+///
+/// The hash comes first, as in lazygit, and each subject starts right after its
+/// own graph. Only the widest graph's row is held to the useful stretch, since a
+/// history with many branches has a few wide rows, and padding every graph to
+/// theirs would take that width from the subject of every row.
 fn log_cols(area_w: u16, log: &Log) -> LogCols {
-    let graph = log.rows.iter().map(|r| cells(&r.graph)).max().unwrap_or(0);
+    let graph_w = log.graph.iter().map(|r| graph::width(r)).max().unwrap_or(0);
     let (mut hash, mut subject, mut author, mut date) = (0, 0, 0, 0);
     // Three cells keep small counts from shifting the columns.
     let (mut files, mut add, mut del) = (3, 3, 3);
@@ -1551,8 +1570,8 @@ fn log_cols(area_w: u16, log: &Log) -> LogCols {
     }
     let (author, date) = (author.min(14), date.min(14));
     let inner = (area_w as usize).saturating_sub(2);
-    // The graph takes its own width and a space.
-    let need = graph + 1 + subject.min(SUBJECT_GOAL);
+    // The widest graph takes its width and a space.
+    let need = graph_w + 1 + subject.min(SUBJECT_GOAL);
     // Hash, then the columns beside the commit column.
     let layouts = [
         [hash, 14, 14, files.max(5), add.max(7), del.max(7)],
@@ -1567,11 +1586,25 @@ fn log_cols(area_w: u16, log: &Log) -> LogCols {
     LogCols { hash, widths: [room_beside(inner, &others), author, date, files, add, del] }
 }
 
-fn log_row(r: &GraphRow, log: &Log, cols: &LogCols) -> Row<'static> {
-    let graph = Span::styled(r.graph.clone(), Style::new().fg(Color::Blue));
-    let Some(c) = r.commit.map(|i| &log.commits[i]) else {
-        return Row::new(vec![Cell::from(Line::from(graph))]);
-    };
+/// Colors of the lanes of the commit graph. Yellow is left out because the hash
+/// beside the graph is yellow, and green and red because they mean added and
+/// deleted.
+const LANES: [Color; graph::COLORS] = [Color::Blue, Color::Magenta, Color::Cyan];
+
+/// A commit's row of the graph.
+fn graph_spans(lanes: &[graph::Cell], symbols: Symbols) -> Vec<Span<'static>> {
+    let mut spans = Vec::with_capacity(lanes.len() * 2);
+    for (i, cell) in lanes.iter().enumerate() {
+        let (lane, gap) = cell.glyphs(symbols);
+        spans.push(Span::styled(lane.to_string(), Style::new().fg(LANES[cell.color])));
+        if i + 1 < lanes.len() {
+            spans.push(Span::styled(gap.to_string(), Style::new().fg(LANES[cell.gap_color])));
+        }
+    }
+    spans
+}
+
+fn log_row(c: &Commit, lanes: &[graph::Cell], cols: &LogCols, symbols: Symbols) -> Row<'static> {
     let (a, d) = totals(&c.files);
     let (files, add, del) = if c.merge {
         (Span::styled("merge", Style::new().fg(DIM)), Span::raw(""), Span::raw(""))
@@ -1582,11 +1615,14 @@ fn log_row(r: &GraphRow, log: &Log, cols: &LogCols) -> Row<'static> {
             Span::styled(minus(d), Style::new().fg(DEL)),
         )
     };
-    let mut commit = vec![graph, Span::raw(" ")];
+    let mut commit = Vec::new();
     if cols.hash > 0 {
-        commit.extend([Span::styled(c.short.clone(), Style::new().fg(Color::Yellow)), Span::raw(" ")]);
+        // Padded to the longest hash, so the graphs start in one column.
+        let gap = " ".repeat(cols.hash.saturating_sub(cells(&c.short)));
+        commit.extend([Span::styled(c.short.clone(), Style::new().fg(Color::Yellow)), Span::raw(gap)]);
     }
-    commit.push(Span::raw(c.subject.clone()));
+    commit.extend(graph_spans(lanes, symbols));
+    commit.extend([Span::raw(" "), Span::raw(c.subject.clone())]);
     Row::new(shown(&cols.widths, [
         Cell::from(Line::from(commit)),
         Cell::from(Line::from(c.author.clone()).fg(Color::Magenta)),
@@ -1597,9 +1633,9 @@ fn log_row(r: &GraphRow, log: &Log, cols: &LogCols) -> Row<'static> {
     ]))
 }
 
-fn log_table(log: &Log, area_w: u16) -> Table<'static> {
+fn log_table(log: &Log, area_w: u16, symbols: Symbols) -> Table<'static> {
     let cols = log_cols(area_w, log);
-    let rows: Vec<Row> = log.rows.iter().map(|r| log_row(r, log, &cols)).collect();
+    let rows: Vec<Row> = log.commits.iter().zip(&log.graph).map(|(c, g)| log_row(c, g, &cols, symbols)).collect();
     shown_table(rows, &cols.widths)
 }
 
@@ -2346,17 +2382,18 @@ mod tests {
             rel_date: "10 minutes ago".into(),
             date: "2026-11-04".into(),
             merge: false,
+            parents: Vec::new(),
             subject: subject.into(),
             files: vec![stat("src/main.rs", added, 2)],
         }
     }
 
-    /// Commits in a straight line, plus a connector row like merges have.
-    fn log_of(commits: Vec<Commit>) -> Log {
-        let mut rows: Vec<GraphRow> =
-            (0..commits.len()).map(|i| GraphRow { graph: "*".into(), commit: Some(i) }).collect();
-        rows.push(GraphRow { graph: "|\\".into(), commit: None });
-        Log { commits, rows }
+    /// Commits in a straight line, each the parent of the one before.
+    fn log_of(mut commits: Vec<Commit>) -> Log {
+        for i in 1..commits.len() {
+            commits[i - 1].parents = vec![commits[i].hash.clone()];
+        }
+        Log { graph: graph::layout(&commits), commits }
     }
 
     const LONG_SUBJECT: &str = "Fix the narrow layout of a list that goes on and on";
@@ -2375,35 +2412,35 @@ mod tests {
 
     #[test]
     fn commit_list_keeps_its_full_layout_while_the_subject_has_room() {
-        // Graph and space (3, the connector row is wider), hash and space (8),
-        // 24 of subject, then 47 of columns and 5 gaps: 87 inside the borders.
+        // Hash and space (8), graph and space (2, one lane), 24 of subject, then
+        // 47 of columns and 5 gaps: 86 inside the borders.
         let log = sample_log();
-        for width in [89, 100, 200] {
+        for width in [88, 100, 200] {
             let cols = log_cols(width, &log);
             assert_eq!(cols.hash, 8, "width {width}");
             assert_eq!(cols.widths, [width as usize - 54, 14, 14, 5, 7, 7], "width {width}");
         }
-        assert_eq!(log_cols(88, &log).widths[3], 3);
+        assert_eq!(log_cols(87, &log).widths[3], 3);
     }
 
     #[test]
     fn commit_list_gives_up_padding_then_author_date_and_hash() {
-        // A column stays while the commit column keeps 35 cells: graph and
-        // space (3), hash and space (8), 24 of subject.
+        // A column stays while the commit column keeps 34 cells: hash and
+        // space (8), graph and space (2), 24 of subject.
         let log = sample_log();
         // The padding goes first: author and date fit their longest value.
-        assert_eq!(log_cols(88, &log).widths, [45, 11, 14, 3, 5, 3]);
+        assert_eq!(log_cols(87, &log).widths, [44, 11, 14, 3, 5, 3]);
         // Then the author.
-        assert_eq!(log_cols(78, &log).widths, [35, 11, 14, 3, 5, 3]);
-        assert_eq!(log_cols(77, &log).widths, [46, 0, 14, 3, 5, 3]);
+        assert_eq!(log_cols(77, &log).widths, [34, 11, 14, 3, 5, 3]);
+        assert_eq!(log_cols(76, &log).widths, [45, 0, 14, 3, 5, 3]);
         // Then the date.
-        assert_eq!(log_cols(66, &log).widths, [35, 0, 14, 3, 5, 3]);
-        assert_eq!(log_cols(65, &log).widths, [49, 0, 0, 3, 5, 3]);
+        assert_eq!(log_cols(65, &log).widths, [34, 0, 14, 3, 5, 3]);
+        assert_eq!(log_cols(64, &log).widths, [48, 0, 0, 3, 5, 3]);
         // And last the hash.
-        let cols = log_cols(51, &log);
-        assert_eq!((cols.hash, cols.widths), (8, [35, 0, 0, 3, 5, 3]));
         let cols = log_cols(50, &log);
-        assert_eq!((cols.hash, cols.widths), (0, [34, 0, 0, 3, 5, 3]));
+        assert_eq!((cols.hash, cols.widths), (8, [34, 0, 0, 3, 5, 3]));
+        let cols = log_cols(49, &log);
+        assert_eq!((cols.hash, cols.widths), (0, [33, 0, 0, 3, 5, 3]));
     }
 
     #[test]
@@ -2418,10 +2455,10 @@ mod tests {
     #[test]
     fn short_subjects_keep_the_columns_longer() {
         let log = log_of(vec![commit("f512c0e", "Fix", "Zhimin Chen", 5)]);
-        // Graph and space (3), hash and space (8), subject (3): the author stays
+        // Graph and space (2), hash and space (8), subject (3): the author stays
         // down to where the commit column holds just that.
-        assert_eq!(log_cols(55, &log).widths, [14, 11, 14, 3, 3, 3]);
-        assert_eq!(log_cols(54, &log).widths[1], 0);
+        assert_eq!(log_cols(54, &log).widths, [13, 11, 14, 3, 3, 3]);
+        assert_eq!(log_cols(53, &log).widths[1], 0);
     }
 
     #[test]
@@ -2443,25 +2480,98 @@ mod tests {
     #[test]
     fn commit_list_shows_subject_and_counts_at_every_width() {
         let log = sample_log();
-        // 33 is where the 14 cells of subject checked here still fit.
-        for width in 33..=130u16 {
-            let screen = draw_table(width, 5, log_table(&log, width));
+        // 32 is where the 14 cells of subject checked here still fit.
+        for width in 32..=130u16 {
+            let screen = draw_table(width, 5, log_table(&log, width, Symbols::Classic));
             assert!(screen[1].contains("Fix the narrow"), "width {width}: {}", screen[1]);
             assert!(screen[1].contains("1f"), "width {width}: {}", screen[1]);
             assert!(screen[1].contains("+1234") && screen[1].contains("-2"), "width {width}: {}", screen[1]);
             assert!(screen[2].contains("Short one"), "width {width}: {}", screen[2]);
             // Columns are hidden whole, in this order. None is left half-drawn.
-            assert_eq!(screen[1].contains("f512c0e"), width >= 51, "width {width}: {}", screen[1]);
-            assert_eq!(screen[1].contains("10 minutes ago"), width >= 66, "width {width}: {}", screen[1]);
-            assert_eq!(screen[1].contains("Zhimin Chen"), width >= 78, "width {width}: {}", screen[1]);
+            assert_eq!(screen[1].contains("f512c0e"), width >= 50, "width {width}: {}", screen[1]);
+            assert_eq!(screen[1].contains("10 minutes ago"), width >= 65, "width {width}: {}", screen[1]);
+            assert_eq!(screen[1].contains("Zhimin Chen"), width >= 77, "width {width}: {}", screen[1]);
         }
+    }
+
+    #[test]
+    fn the_commit_graph_follows_the_hash_and_colors_its_lanes() {
+        let mut commits = vec![
+            commit("aaaaaaa", "Merge branch 'x'", "A", 0),
+            commit("bbbbbbb", "On the branch", "A", 1),
+            commit("ccccccc", "On main", "A", 2),
+        ];
+        commits[0].parents = vec!["ccccccc000".into(), "bbbbbbb000".into()];
+        commits[1].parents = vec!["ddddddd000".into()];
+        commits[2].parents = vec!["ddddddd000".into()];
+        let log = Log { graph: graph::layout(&commits), commits };
+        let draw = |symbols| {
+            let mut t = Terminal::new(TestBackend::new(100, 5)).unwrap();
+            t.draw(|f| f.render_widget(log_table(&log, 100, symbols).block(panel()), f.area())).unwrap();
+            t.backend().buffer().clone()
+        };
+        let b = draw(Symbols::Classic);
+        let row = |y: u16| (0..100).map(|x| b[(x, y)].symbol()).collect::<String>();
+        // The hash first, as in lazygit, then the graph and the subject.
+        assert!(row(1).starts_with("│aaaaaaa ◎─╮ Merge"), "{}", row(1));
+        assert!(row(2).starts_with("│bbbbbbb │ ○ On the"), "{}", row(2));
+        assert!(row(3).starts_with("│ccccccc ○ │ On main"), "{}", row(3));
+        // Main in the first color; the line to the merged branch, and the branch
+        // itself, in the second. The graph starts after the border, the hash and
+        // its space: at x = 9.
+        let fg = |x: u16, y: u16| b[(x, y)].fg;
+        assert_eq!([fg(9, 1), fg(10, 1), fg(11, 1)], [Color::Blue, Color::Magenta, Color::Magenta]);
+        assert_eq!([fg(9, 2), fg(11, 2), fg(9, 3), fg(11, 3)], [Color::Blue, Color::Magenta, Color::Blue, Color::Magenta]);
+        // The same cells in the branch drawing symbols: a filled circle with lines
+        // down and to the right, the line, and its bend down.
+        let b = draw(Symbols::Detailed);
+        let lanes: String = (9..12).map(|x| b[(x, 1)].symbol()).collect();
+        assert_eq!(lanes, "\u{f5fc}\u{f5d0}\u{f5d7}");
+    }
+
+    #[test]
+    fn each_subject_starts_right_after_its_own_graph() {
+        // Three commits in a line, then a merge of five branches that fork from one
+        // commit: the line needs one lane, the merge and its branches six. The
+        // hashes differ in length, as `%h` can in one log.
+        let names = ["x1", "x2", "x3", "m", "b", "c", "d", "e", "f", "p"];
+        let mut commits: Vec<Commit> = names.iter().map(|h| commit(h, LONG_SUBJECT, "Zhimin Chen", 1)).collect();
+        let hash = |h: &str| format!("{h}000");
+        for i in 0..3 {
+            commits[i].parents = vec![hash(names[i + 1])];
+        }
+        commits[3].parents = ["p", "b", "c", "d", "e", "f"].map(hash).to_vec();
+        for c in &mut commits[4..9] {
+            c.parents = vec![hash("p")];
+        }
+        let log = Log { graph: graph::layout(&commits), commits };
+        let widths: Vec<usize> = log.graph.iter().map(|r| graph::width(r)).collect();
+        assert_eq!(widths, [1, 1, 1, 11, 11, 11, 11, 11, 11, 11]);
+        // Hashes are padded to the longest and its space (3), so every graph
+        // starts in one column, and every subject one cell after its own graph.
+        let screen = draw_table(100, 12, log_table(&log, 100, Symbols::Classic));
+        assert!(screen[1].starts_with("│x1 ○ Fix the narrow"), "{}", screen[1]);
+        assert!(screen[4].starts_with("│m  ◎─┬─┬─┬─┬─╮ Fix the narrow"), "{}", screen[4]);
+        for (i, g) in log.graph.iter().enumerate() {
+            let line: Vec<char> = screen[i + 1].chars().collect();
+            let graph: String = line[4..4 + widths[i]].iter().collect();
+            assert_eq!(graph, graph::text(g, Symbols::Classic), "row {i}");
+            let subject: String = line[4 + widths[i]..].iter().collect();
+            assert!(subject.starts_with(" Fix the narrow"), "row {i}: {}", screen[i + 1]);
+        }
+        // Columns still go by the widest graph: the hash stays while the commit
+        // column holds it (3), that graph and its space (12) and 24 of subject.
+        assert_eq!((log_cols(53, &log).hash, log_cols(52, &log).hash), (3, 0));
+        let screen = draw_table(50, 6, log_table(&log, 50, Symbols::Classic));
+        assert!(screen[1].starts_with("│○ Fix the narrow"), "{}", screen[1]);
+        assert!(screen[4].starts_with("│◎─┬─┬─┬─┬─╮ Fix the narrow"), "{}", screen[4]);
     }
 
     #[test]
     fn tiny_commit_lists_do_not_panic() {
         for width in 1..30 {
-            draw_table(width, 5, log_table(&sample_log(), width));
-            draw_table(width, 5, log_table(&Log::default(), width));
+            draw_table(width, 5, log_table(&sample_log(), width, Symbols::Detailed));
+            draw_table(width, 5, log_table(&Log::default(), width, Symbols::Classic));
         }
     }
 
@@ -3627,7 +3737,8 @@ mod tests {
     /// fails at once.
     fn sample_app() -> App {
         let repo = Arc::new(Repo::at(PathBuf::from("/nonexistent/demo")));
-        let mut app = App::new(repo, &Opts { path: PathBuf::new(), once: false, limit: 300, range: 1 });
+        let opts = Opts { path: PathBuf::new(), once: false, limit: 300, range: 1, graph: Some(Symbols::Classic) };
+        let mut app = App::new(repo, &opts);
         app.handle_msg(Msg::Work(Ok(WorkTree {
             branch: "main".into(),
             staged: vec![stat("src/main.rs", 12, 3)],
@@ -3681,10 +3792,7 @@ mod tests {
                 WorkRow::Header { title, .. } => title.to_string(),
                 WorkRow::File { file, .. } => last(&file.path),
             },
-            1 => {
-                let log = app.log.as_ref().unwrap();
-                log.rows[i].commit.map_or("|".to_string(), |c| log.commits[c].subject.chars().take(10).collect())
-            }
+            1 => app.log.as_ref().unwrap().commits[i].subject.chars().take(10).collect(),
             2 => app.stats.as_ref().unwrap().by_day[i].key[5..].to_string(),
             _ => last(&app.branches.as_ref().unwrap().list[i].name),
         }
@@ -3737,7 +3845,7 @@ mod tests {
     }
 
     #[test]
-    fn a_click_selects_its_row_but_not_a_header_or_graph_lines() {
+    fn a_click_selects_its_row_but_not_a_header() {
         let mut app = sample_app();
         let now = Instant::now();
         draw_app(&mut app, 80, 24);
@@ -3747,14 +3855,7 @@ mod tests {
         // The Unstaged header.
         app.click(spot(&app, Target::Row(2)), now);
         assert_eq!(app.work_state.selected(), Some(4));
-        app.tab = 1;
-        draw_app(&mut app, 80, 24);
-        app.click(spot(&app, Target::Row(1)), now);
-        assert_eq!(app.log_state.selected(), Some(1));
-        // The connector row below the last commit.
-        app.click(spot(&app, Target::Row(2)), now);
-        assert_eq!(app.log_state.selected(), Some(1));
-        for (tab, row) in [(2, 2), (3, 1)] {
+        for (tab, row) in [(1, 1), (2, 2), (3, 1)] {
             app.tab = tab;
             draw_app(&mut app, 80, 24);
             app.click(spot(&app, Target::Row(row)), now);
